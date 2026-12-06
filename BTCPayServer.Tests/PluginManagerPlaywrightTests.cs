@@ -1,17 +1,23 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Threading;
 using System.Threading.Tasks;
 using BTCPayServer.Abstractions.Contracts;
 using BTCPayServer.Abstractions.Models;
 using BTCPayServer.Configuration;
 using BTCPayServer.Plugins;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Filters;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Playwright;
 using Newtonsoft.Json;
 using Xunit;
@@ -33,6 +39,7 @@ public class PluginManagerPlaywrightTests(ITestOutputHelper helper) : UnitTestBa
     private const string ManagedPluginReleaseNotes = "Improve CSV exports for large inventories.\nDocument the release labels.";
     private const string LongFallbackPluginIdentifier = "BTCPayServer.Tests.PluginWithAnIntentionallyLongFallbackIdentifier";
     private const string BuilderBaseUrl = "https://review-builder.invalid/team/";
+    private const string InstalledPluginsPath = "/server/plugins";
 
     [Fact]
     public async Task ShowsRuntimeFailureForAutomaticallyDisabledPlugin()
@@ -218,6 +225,165 @@ public class PluginManagerPlaywrightTests(ITestOutputHelper helper) : UnitTestBa
             "() => [document.documentElement.clientWidth, document.documentElement.scrollWidth]");
         Assert.True(pageWidths[1] <= pageWidths[0],
             $"The installed plugins page overflowed horizontally ({pageWidths[1]}px > {pageWidths[0]}px).");
+    }
+
+    [Theory]
+    [InlineData("/server/plugins")]
+    [InlineData("/server/plugins/directory")]
+    public async Task RestartsFromPluginPage(string pagePath)
+    {
+        await using var s = CreatePlaywrightTester(newDb: true);
+        var pluginDir = Path.Combine(TestUtils.TestDirectory, s.Server.Scope, "pay", "plugins");
+        s.Server.PayTester.PluginDir = pluginDir;
+        var restartRequested = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+        s.Server.PayTester.ConfigureServices = services => services.Configure<MvcOptions>(options =>
+            options.Filters.Add(new RestartRequestTimingFilter(restartRequested)));
+        await s.StartAsync();
+        await s.RegisterNewUser(true);
+        await s.SkipWizard();
+
+        var maintenance = await s.Page.APIRequest.GetAsync(new Uri(s.ServerUri, "/server/maintenance").AbsoluteUri);
+        Assert.Equal(404, maintenance.Status);
+
+        PluginManager.QueueCommands(pluginDir, ("delete", "RestartFixture"));
+        await s.Page.RouteAsync(url => !url.StartsWith(s.ServerUri.AbsoluteUri, StringComparison.Ordinal), route => route.AbortAsync());
+        await s.GoToUrl(pagePath);
+
+        var stopped = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var lifetime = s.Server.PayTester.GetService<IHostApplicationLifetime>();
+        using var registration = lifetime.ApplicationStopping.Register(() => stopped.TrySetResult(Stopwatch.GetTimestamp()));
+        await ClickRestartAndAssertRedirect(s, pagePath);
+
+        var requestTimestamp = await restartRequested.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        var stoppingTimestamp = await stopped.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        var gracePeriod = Stopwatch.GetElapsedTime(requestTimestamp, stoppingTimestamp);
+        Assert.True(gracePeriod >= TimeSpan.FromSeconds(2.75), $"Restart began after only {gracePeriod.TotalMilliseconds:F0} ms.");
+    }
+
+    [Fact]
+    public async Task ReturnsToInstalledPluginsWhenPluginCatalogStallsDuringRestart()
+    {
+        const string dependencyIdentifier = "BTCPayServer.Tests.InventoryDependency";
+        const string dependencyName = "Inventory Dependency";
+        var updatesJson = JsonConvert.SerializeObject(new[]
+        {
+            new
+            {
+                projectSlug = ManagedPluginSlug,
+                buildId = 1,
+                manifestInfo = new
+                {
+                    identifier = ManagedPluginIdentifier,
+                    name = ManagedPluginName,
+                    version = ManagedPluginVersion,
+                    dependencies = new[] { new { identifier = dependencyIdentifier, condition = ">=1.0.0" } }
+                }
+            }
+        });
+        var httpContextAccessor = new HttpContextAccessor();
+        var catalog = new StallingPluginCatalog(updatesJson, httpContextAccessor);
+        using var builder = new HttpClient(catalog) { BaseAddress = new Uri(BuilderBaseUrl) };
+        await using var s = CreatePlaywrightTester(newDb: true);
+        var pluginDir = Path.Combine(TestUtils.TestDirectory, s.Server.Scope, "pay", "plugins");
+        s.Server.PayTester.PluginDir = pluginDir;
+        s.Server.PayTester.ConfigureServices = services =>
+        {
+            services.Replace(ServiceDescriptor.Singleton<IHttpContextAccessor>(httpContextAccessor));
+            services.AddSingleton<IBTCPayServerPlugin>(new InstalledPluginFixture(dependencyIdentifier, dependencyName, new Version(1, 0, 0)));
+            services.RemoveAll<PluginBuilderClient>();
+            services.AddSingleton(new PluginBuilderClient(builder));
+        };
+
+        try
+        {
+            await s.StartAsync();
+            await s.RegisterNewUser(true);
+            await s.SkipWizard();
+
+            // A pending upload without a local manifest relies on the catalog for its dependencies.
+            PluginManager.QueueCommands(pluginDir, ("install", ManagedPluginIdentifier));
+            Assert.False(File.Exists(Path.Combine(pluginDir, ManagedPluginIdentifier + ".json")));
+
+            await s.GoToUrl(InstalledPluginsPath);
+            var plugins = s.Page.Locator(".installed-plugins");
+            var uninstallDependency = plugins.GetByRole(AriaRole.Button, new() { Name = $"Uninstall: {dependencyName}", Exact = true });
+            var upload = plugins.GetByRole(AriaRole.Button, new() { Name = "Upload plugin", Exact = true });
+            var restart = plugins.GetByRole(AriaRole.Button, new() { Name = "Restart now", Exact = true });
+            await Expect(uninstallDependency).ToBeDisabledAsync();
+            Assert.Equal(1, catalog.PageRequests);
+
+            var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var lifetime = s.Server.PayTester.GetService<IHostApplicationLifetime>();
+            using var registration = lifetime.ApplicationStopping.Register(() => stopped.TrySetResult());
+            await ClickRestartAndAssertRedirect(s, InstalledPluginsPath);
+            await Expect(plugins.GetByRole(AriaRole.Row).Filter(new() { HasText = dependencyName })).ToBeVisibleAsync();
+            await Expect(plugins.GetByRole(AriaRole.Row).Filter(new() { HasText = ManagedPluginIdentifier }))
+                .ToContainTextAsync("Installation pending");
+            await Expect(plugins.Locator("form[method=post]")).ToHaveCountAsync(0);
+            await Expect(upload).ToHaveCountAsync(0);
+            await Expect(restart).ToHaveCountAsync(0);
+            await Expect(uninstallDependency.And(plugins.Locator("button:enabled"))).ToHaveCountAsync(0);
+            Assert.Equal(1, catalog.PageRequests);
+
+            catalog.Resume();
+            await s.GoToUrl(InstalledPluginsPath);
+            await Expect(upload).ToBeEnabledAsync();
+            await Expect(restart).ToBeEnabledAsync();
+            await Expect(uninstallDependency).ToBeDisabledAsync();
+            Assert.Equal(2, catalog.PageRequests);
+            await stopped.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        }
+        finally
+        {
+            builder.CancelPendingRequests();
+        }
+    }
+
+    private static async Task ClickRestartAndAssertRedirect(PlaywrightTester s, string pagePath)
+    {
+        var response = await s.Page.RunAndWaitForResponseAsync(
+            () => s.Page.GetByRole(AriaRole.Button, new() { Name = "Restart now", Exact = true }).ClickAsync(),
+            r => r.Request.Method == "POST" && r.Request.IsNavigationRequest);
+
+        Assert.Equal(302, response.Status);
+        Assert.Equal(pagePath, await response.HeaderValueAsync("location"));
+        await Expect(s.Page).ToHaveURLAsync(new Uri(s.ServerUri, pagePath).AbsoluteUri);
+        await Expect(s.Page.GetByText("BTCPay will restart momentarily.", new() { Exact = true })).ToBeVisibleAsync();
+    }
+
+    private sealed class RestartRequestTimingFilter(TaskCompletionSource<long> restartRequested) : IActionFilter
+    {
+        public void OnActionExecuting(ActionExecutingContext context)
+        {
+            var request = context.HttpContext.Request;
+            if (HttpMethods.IsPost(request.Method) && request.Path == "/server/plugins/restart")
+                restartRequested.TrySetResult(Stopwatch.GetTimestamp());
+        }
+
+        public void OnActionExecuted(ActionExecutedContext context) { }
+    }
+
+    private sealed class StallingPluginCatalog(string updatesJson, IHttpContextAccessor httpContextAccessor) : HttpMessageHandler
+    {
+        private readonly TaskCompletionSource _resumed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _pageRequests;
+        public int PageRequests => Volatile.Read(ref _pageRequests);
+
+        public void Resume() => _resumed.TrySetResult();
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            // Observe the page's catalog calls independently of the background update fetcher.
+            var pageRequest = httpContextAccessor.HttpContext?.Request;
+            var fromInstalledPlugins = pageRequest is not null && HttpMethods.IsGet(pageRequest.Method) && pageRequest.Path == InstalledPluginsPath;
+            if (fromInstalledPlugins && Interlocked.Increment(ref _pageRequests) > 1)
+                await _resumed.Task.WaitAsync(cancellationToken);
+
+            if (request.Method != HttpMethod.Post || request.RequestUri!.AbsolutePath != "/team/api/v1/plugins/updates")
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+
+            return TestHttpMessageHandler.JsonResponse(fromInstalledPlugins ? updatesJson : "[]");
+        }
     }
 
     private static async Task InstallCrashPlugin(

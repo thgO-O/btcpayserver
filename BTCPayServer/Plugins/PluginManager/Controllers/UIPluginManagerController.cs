@@ -7,12 +7,15 @@ using BTCPayServer.Abstractions.Contracts;
 using BTCPayServer.Abstractions.Extensions;
 using BTCPayServer.Abstractions.Models;
 using BTCPayServer.Client;
+using BTCPayServer.Logging;
 using BTCPayServer.Plugins.PluginManagement.Models;
 using BTCPayServer.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Localization;
+using Microsoft.Extensions.Logging;
 using static BTCPayServer.Plugins.PluginService;
 
 namespace BTCPayServer.Plugins.PluginManagement.Controllers;
@@ -26,10 +29,14 @@ public class UIPluginManagerController(
     IStringLocalizer stringLocalizer)
     : Controller
 {
+    private const string RestartConfirmation = "PluginManager.RestartConfirmation";
+
     [HttpGet]
     public async Task<IActionResult> ListPlugins()
     {
-        var model = await CreateInstalledPluginsViewModel();
+        var isRestartConfirmation = TempData[RestartConfirmation] is true;
+        var model = await CreateInstalledPluginsViewModel(isRestartConfirmation ? [] : null);
+        model.IsReadOnly = isRestartConfirmation;
         return View(model);
     }
 
@@ -54,6 +61,23 @@ public class UIPluginManagerController(
             btcpayVersion,
             preReleaseEnabled);
         return View(model);
+    }
+
+    [HttpPost("restart")]
+    public IActionResult Restart(
+        [FromServices] IHostApplicationLifetime applicationLifetime,
+        [FromServices] Logs logs,
+        string returnTo = null)
+    {
+        TempData[WellKnownTempData.SuccessMessage] = stringLocalizer["BTCPay will restart momentarily."].Value;
+        logs.PayServer.LogInformation("A soft restart has been requested");
+        _ = Task.Delay(TimeSpan.FromSeconds(3)).ContinueWith(_ => applicationLifetime.StopApplication(), TaskScheduler.Default);
+
+        if (string.Equals(returnTo, "directory", StringComparison.OrdinalIgnoreCase))
+            return RedirectToAction(nameof(PluginDirectory));
+
+        TempData[RestartConfirmation] = true;
+        return RedirectToAction(nameof(ListPlugins));
     }
 
     [HttpGet("panel")]

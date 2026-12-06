@@ -6,6 +6,7 @@ namespace BTCPayServer.Plugins.PluginManagement.Models
     public class InstalledPluginsViewModel
     {
         public List<InstalledPluginRowViewModel> Plugins { get; set; } = [];
+        public bool IsReadOnly { get; set; }
     }
 
     public class InstalledPluginRowViewModel
